@@ -27,9 +27,14 @@ export const MENU_CATALOG_STORAGE_KEY = "yakinhome_menu_catalog";
 export const MENU_CATALOG_EVENT = "yakinhome-menu-catalog-updated";
 const DEFAULT_CATEGORY_ID = "yakissobas";
 
+// Cache em memória impede perda do cardápio quando o localStorage excede a cota (ex.: fotos base64)
+let inMemoryCatalog: MenuCatalog | null = null;
+let isRealtimeSubscribed = false;
+let pendingBroadcast = false;
+
 export function normalizeCatalog(catalog: MenuCatalog): MenuCatalog {
   const categories = [...(catalog.categories || [])].sort((a, b) => a.order - b.order);
-  let products: MenuProduct[] = [...(catalog.products || [])]
+  let normalizedProducts: MenuProduct[] = [...(catalog.products || [])]
     .map((p) => ({
       ...p,
       extras: Array.isArray(p.extras) ? p.extras : undefined,
@@ -45,7 +50,7 @@ export function normalizeCatalog(catalog: MenuCatalog): MenuCatalog {
   );
 
   if (marmitasGrandesCat) {
-    const grandesProducts = products.filter((p) => p.categoryId === marmitasGrandesCat.id);
+    const grandesProducts = normalizedProducts.filter((p) => p.categoryId === marmitasGrandesCat.id);
     if (grandesProducts.length === 0) {
       const marmitasMediasCat = categories.find(
         (c) =>
@@ -55,9 +60,9 @@ export function normalizeCatalog(catalog: MenuCatalog): MenuCatalog {
       );
 
       if (marmitasMediasCat) {
-        const mediasProducts = products.filter((p) => p.categoryId === marmitasMediasCat.id);
+        const mediasProducts = normalizedProducts.filter((p) => p.categoryId === marmitasMediasCat.id);
         if (mediasProducts.length > 0) {
-          const maxId = Math.max(...products.map((p) => Number(p.id) || 0), 100);
+          const maxId = Math.max(...normalizedProducts.map((p) => Number(p.id) || 0), 100);
           const copiedGrandes: MenuProduct[] = mediasProducts.map((p, idx) => ({
             ...p,
             id: maxId + idx + 1,
@@ -69,7 +74,7 @@ export function normalizeCatalog(catalog: MenuCatalog): MenuCatalog {
               id: `ext-${p.id || idx}-${eIdx}-${(e.name || "extra").toLowerCase().replace(/\s+/g, "_")}`,
             })),
           }));
-          products = [...products, ...copiedGrandes];
+          normalizedProducts = [...normalizedProducts, ...copiedGrandes];
         }
       }
     }
@@ -77,7 +82,7 @@ export function normalizeCatalog(catalog: MenuCatalog): MenuCatalog {
 
   return {
     categories,
-    products,
+    products: normalizedProducts,
   };
 }
 
@@ -98,18 +103,29 @@ export function getDefaultMenuCatalog(): MenuCatalog {
   });
 }
 
+export function hasSavedMenuCatalog(): boolean {
+  if (inMemoryCatalog) return true;
+  if (typeof localStorage === "undefined") return false;
+  try {
+    const raw = localStorage.getItem(MENU_CATALOG_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Partial<MenuCatalog>;
+    return Array.isArray(parsed?.categories) && Array.isArray(parsed?.products);
+  } catch {
+    return false;
+  }
+}
+
 function notifyMenuCatalogUpdated(catalog: MenuCatalog) {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(
-    new CustomEvent(MENU_CATALOG_EVENT, { detail: catalog })
-  );
+  window.dispatchEvent(new CustomEvent(MENU_CATALOG_EVENT, { detail: catalog }));
 }
 
 /**
- * Retorna o cardápio atual do localStorage ou o padrão caso ainda não exista.
- * Importante: NÃO ressurge itens deletados! O que o usuário salvou é a verdade.
+ * Retorna o cardápio atual em memória/localStorage ou o padrão caso ainda não exista.
  */
 export function getMenuCatalog(): MenuCatalog {
+  if (inMemoryCatalog) return inMemoryCatalog;
   if (typeof localStorage === "undefined") return getDefaultMenuCatalog();
 
   try {
@@ -121,7 +137,9 @@ export function getMenuCatalog(): MenuCatalog {
       return getDefaultMenuCatalog();
     }
 
-    return normalizeCatalog(parsed);
+    const normalized = normalizeCatalog(parsed);
+    inMemoryCatalog = normalized;
+    return normalized;
   } catch {
     return getDefaultMenuCatalog();
   }
@@ -137,37 +155,48 @@ if (localBroadcast) {
   localBroadcast.onmessage = (event) => {
     if (event.data?.catalog) {
       const normalized = normalizeCatalog(event.data.catalog);
+      inMemoryCatalog = normalized;
       if (typeof localStorage !== "undefined") {
         try {
           localStorage.setItem(MENU_CATALOG_STORAGE_KEY, JSON.stringify(normalized));
         } catch {
-          // ignore
+          // ignore quota overflow; inMemoryCatalog já está atualizado
         }
       }
       notifyMenuCatalogUpdated(normalized);
       notifySubscribers(normalized);
+    } else if (event.data?.sync) {
+      fetchMenuCatalog().then((latest) => notifySubscribers(latest));
     }
   };
 }
 
 /**
- * Salva localmente no localStorage e emite evento de sincronização instantânea
+ * Salva localmente (memória + localStorage) e emite evento de sincronização instantânea
  */
 export function saveLocalMenuCatalog(catalog: MenuCatalog, broadcastAcrossTabs = true): MenuCatalog {
   const normalized = normalizeCatalog(catalog);
+  inMemoryCatalog = normalized;
+
   if (typeof localStorage !== "undefined") {
     try {
       localStorage.setItem(MENU_CATALOG_STORAGE_KEY, JSON.stringify(normalized));
     } catch (err) {
-      console.warn("Aviso ao salvar cardápio no localStorage:", err);
+      console.warn("Aviso ao salvar cardápio no localStorage (mantido em memória):", err);
     }
   }
+
   notifyMenuCatalogUpdated(normalized);
+
   if (broadcastAcrossTabs && localBroadcast) {
     try {
       localBroadcast.postMessage({ catalog: normalized });
     } catch {
-      // ignore
+      try {
+        localBroadcast.postMessage({ sync: true });
+      } catch {
+        // ignore
+      }
     }
   }
   return normalized;
@@ -175,8 +204,6 @@ export function saveLocalMenuCatalog(catalog: MenuCatalog, broadcastAcrossTabs =
 
 /**
  * Busca o cardápio mais recente do Supabase (nuvem) e atualiza o cache local.
- * Utiliza a tabela 'site_theme' (linha id: 2), que possui leitura pública (anon)
- * e escrita autenticada para administrador.
  */
 export async function fetchMenuCatalog(): Promise<MenuCatalog> {
   try {
@@ -193,17 +220,30 @@ export async function fetchMenuCatalog(): Promise<MenuCatalog> {
       }
     }
 
-    return getMenuCatalog();
+    return inMemoryCatalog ?? getMenuCatalog();
   } catch (error) {
     console.warn("Não foi possível carregar cardápio do Supabase:", error);
-    return getMenuCatalog();
+    return inMemoryCatalog ?? getMenuCatalog();
   }
 }
 
+function sendCatalogBroadcastSignal() {
+  if (!globalRealtimeChannel) return;
+  if (!isRealtimeSubscribed) {
+    pendingBroadcast = true;
+    return;
+  }
+  globalRealtimeChannel
+    .send({
+      type: "broadcast",
+      event: "menu-catalog-updated",
+      payload: { timestamp: Date.now() },
+    })
+    .catch((err) => console.warn("Aviso ao enviar broadcast realtime:", err));
+}
+
 /**
- * Salva o cardápio tanto localmente quanto no Supabase.
- * Salva localmente primeiro para resposta instantânea na UI, depois sincroniza na nuvem
- * e dispara broadcast em tempo real para todos os clientes conectados.
+ * Salva o cardápio tanto localmente quanto no Supabase e notifica clientes em tempo real.
  */
 export async function saveMenuCatalog(
   catalog: MenuCatalog
@@ -227,23 +267,19 @@ export async function saveMenuCatalog(
     } else {
       savedToRemote = true;
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.warn("Erro ao salvar cardápio no Supabase:", err);
-    remoteError = err?.message || String(err);
+    remoteError = err instanceof Error ? err.message : String(err);
   }
 
   // Notifica assinantes locais da aba
   notifySubscribers(normalized);
 
-  // Envia broadcast em tempo real via WebSocket do Supabase para todos os clientes conectados
+  // Envia sinal leve (poucos bytes, nunca excede limite do WebSocket) após salvar no Supabase
   try {
     ensureRealtimeSubscription();
-    if (globalRealtimeChannel) {
-      globalRealtimeChannel.send({
-        type: "broadcast",
-        event: "menu-catalog-updated",
-        payload: { catalog: normalized, timestamp: Date.now() },
-      });
+    if (savedToRemote) {
+      sendCatalogBroadcastSignal();
     }
   } catch (e) {
     console.warn("Aviso ao enviar broadcast realtime:", e);
@@ -280,8 +316,8 @@ function ensureRealtimeSubscription() {
           broadcast: { self: false },
         },
       })
-      // 1. Escuta Broadcast direto via WebSocket (instantâneo entre dispositivos)
-      .on("broadcast", { event: "menu-catalog-updated" }, async (payload: any) => {
+      // 1. Escuta sinal leve via Broadcast WebSocket e busca estado oficial do Supabase
+      .on("broadcast", { event: "menu-catalog-updated" }, async (payload: { payload?: { catalog?: MenuCatalog } }) => {
         const remoteCatalog = payload?.payload?.catalog;
         if (remoteCatalog && Array.isArray(remoteCatalog.categories) && Array.isArray(remoteCatalog.products)) {
           const saved = saveLocalMenuCatalog(remoteCatalog, false);
@@ -291,20 +327,22 @@ function ensureRealtimeSubscription() {
           notifySubscribers(latest);
         }
       })
-      // 2. Escuta alterações no banco de dados Postgres (fallback se realtime DB ativo)
+      // 2. Escuta alterações diretas no banco Postgres (site_theme id=2)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "site_theme" },
-        async (payload: any) => {
-          if (!payload?.new || (payload.new as any).id === 2) {
+        async (payload: { new?: { id?: number } }) => {
+          if (!payload?.new || payload.new.id === 2) {
             const latest = await fetchMenuCatalog();
             notifySubscribers(latest);
           }
         }
       )
       .subscribe((status) => {
-        if (status === "SUBSCRIBED") {
-          console.log("[Cardápio] Canal realtime sincronizado com sucesso.");
+        isRealtimeSubscribed = status === "SUBSCRIBED";
+        if (status === "SUBSCRIBED" && pendingBroadcast) {
+          pendingBroadcast = false;
+          sendCatalogBroadcastSignal();
         }
       });
   } catch (err) {
@@ -328,6 +366,8 @@ export function subscribeMenuCatalog(onChange: (catalog: MenuCatalog) => void) {
         console.warn("Erro ao remover canal de realtime:", err);
       }
       globalRealtimeChannel = null;
+      isRealtimeSubscribed = false;
+      pendingBroadcast = false;
     }
   };
 }

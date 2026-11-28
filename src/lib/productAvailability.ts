@@ -10,6 +10,10 @@ type ProductAvailabilityRow = {
   available: boolean;
 };
 
+let inMemoryAvailability: ProductAvailabilityMap | null = null;
+let isAvailabilityChannelSubscribed = false;
+let pendingAvailabilityBroadcast = false;
+
 // ── BUS DE COMUNICAÇÃO LOCAL INSTANTÂNEA ENTRE ABAS ──
 const localAvailabilityBroadcast =
   typeof window !== "undefined" && "BroadcastChannel" in window
@@ -19,14 +23,16 @@ const localAvailabilityBroadcast =
 if (localAvailabilityBroadcast) {
   localAvailabilityBroadcast.onmessage = (event) => {
     if (event.data?.availability) {
+      const next = event.data.availability as ProductAvailabilityMap;
+      inMemoryAvailability = next;
       if (typeof window !== "undefined") {
         try {
-          window.localStorage.setItem(PRODUCT_AVAILABILITY_KEY, JSON.stringify(event.data.availability));
+          window.localStorage.setItem(PRODUCT_AVAILABILITY_KEY, JSON.stringify(next));
         } catch {
           // ignore
         }
       }
-      notifyProductAvailabilityUpdated();
+      notifyProductAvailabilityUpdated(next);
       notifyAvailabilitySubscribers();
     }
   };
@@ -45,25 +51,33 @@ function notifyAvailabilitySubscribers() {
   });
 }
 
-function notifyProductAvailabilityUpdated() {
+function notifyProductAvailabilityUpdated(availability?: ProductAvailabilityMap) {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent(PRODUCT_AVAILABILITY_EVENT));
+  window.dispatchEvent(new CustomEvent(PRODUCT_AVAILABILITY_EVENT, { detail: availability }));
 }
 
 export function getProductAvailability(): ProductAvailabilityMap {
+  if (inMemoryAvailability) return inMemoryAvailability;
   if (typeof window === "undefined") return {};
   try {
     const raw = window.localStorage.getItem(PRODUCT_AVAILABILITY_KEY);
-    return raw ? (JSON.parse(raw) as ProductAvailabilityMap) : {};
+    const parsed = raw ? (JSON.parse(raw) as ProductAvailabilityMap) : {};
+    inMemoryAvailability = parsed;
+    return parsed;
   } catch {
     return {};
   }
 }
 
 function saveLocalProductAvailability(availability: ProductAvailabilityMap, broadcastAcrossTabs = true) {
+  inMemoryAvailability = availability;
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(PRODUCT_AVAILABILITY_KEY, JSON.stringify(availability));
-  notifyProductAvailabilityUpdated();
+  try {
+    window.localStorage.setItem(PRODUCT_AVAILABILITY_KEY, JSON.stringify(availability));
+  } catch {
+    // ignore
+  }
+  notifyProductAvailabilityUpdated(availability);
   if (broadcastAcrossTabs && localAvailabilityBroadcast) {
     try {
       localAvailabilityBroadcast.postMessage({ availability });
@@ -93,47 +107,68 @@ export async function fetchProductAvailability(): Promise<ProductAvailabilityMap
     return availability;
   } catch (error) {
     console.warn("Nao foi possivel carregar estoque do Supabase.", error);
-    return getProductAvailability();
+    return inMemoryAvailability ?? getProductAvailability();
   }
 }
 
-export async function setProductAvailability(
-  productId: number,
-  available: boolean
+function sendAvailabilityBroadcastSignal(next: ProductAvailabilityMap) {
+  if (!globalAvailabilityChannel) return;
+  if (!isAvailabilityChannelSubscribed) {
+    pendingAvailabilityBroadcast = true;
+    return;
+  }
+  globalAvailabilityChannel
+    .send({
+      type: "broadcast",
+      event: "availability-updated",
+      payload: { next, timestamp: Date.now() },
+    })
+    .catch(() => {});
+}
+
+export async function setProductsAvailabilityBatch(
+  updates: Record<number, boolean>
 ): Promise<ProductAvailabilityMap> {
+  const entries = Object.entries(updates);
   const current = getProductAvailability();
-  const next = { ...current, [productId]: available };
+  if (entries.length === 0) return current;
+
+  const next: ProductAvailabilityMap = { ...current };
+  const nowIso = new Date().toISOString();
+  const rows = entries.map(([idStr, available]) => {
+    const product_id = Number(idStr);
+    next[product_id] = available;
+    return { product_id, available, updated_at: nowIso };
+  });
+
   saveLocalProductAvailability(next);
   notifyAvailabilitySubscribers();
 
   try {
     const { error } = await supabase
       .from("product_availability")
-      .upsert(
-        { product_id: productId, available, updated_at: new Date().toISOString() },
-        { onConflict: "product_id" }
-      );
+      .upsert(rows, { onConflict: "product_id" });
 
     if (error) throw error;
   } catch (error) {
-    console.warn("Nao foi possivel salvar estoque no Supabase.", error);
+    console.warn("Nao foi possivel salvar estoque em lote no Supabase.", error);
   }
 
-  // Notifica via broadcast WebSocket do Supabase para todos os clientes
   try {
     ensureAvailabilityChannel();
-    if (globalAvailabilityChannel) {
-      globalAvailabilityChannel.send({
-        type: "broadcast",
-        event: "availability-updated",
-        payload: { productId, available, next },
-      });
-    }
+    sendAvailabilityBroadcastSignal(next);
   } catch {
     // ignore
   }
 
   return next;
+}
+
+export async function setProductAvailability(
+  productId: number,
+  available: boolean
+): Promise<ProductAvailabilityMap> {
+  return setProductsAvailabilityBatch({ [productId]: available });
 }
 
 function ensureAvailabilityChannel() {
@@ -144,7 +179,7 @@ function ensureAvailabilityChannel() {
       .channel("product-availability-bus", {
         config: { broadcast: { self: false } },
       })
-      .on("broadcast", { event: "availability-updated" }, async (payload: any) => {
+      .on("broadcast", { event: "availability-updated" }, async (payload: { payload?: { next?: ProductAvailabilityMap } }) => {
         if (payload?.payload?.next) {
           saveLocalProductAvailability(payload.payload.next, false);
         } else {
@@ -160,7 +195,13 @@ function ensureAvailabilityChannel() {
           notifyAvailabilitySubscribers();
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        isAvailabilityChannelSubscribed = status === "SUBSCRIBED";
+        if (status === "SUBSCRIBED" && pendingAvailabilityBroadcast) {
+          pendingAvailabilityBroadcast = false;
+          sendAvailabilityBroadcastSignal(getProductAvailability());
+        }
+      });
   } catch (err) {
     console.warn("Nao foi possivel conectar canal de estoque:", err);
   }
@@ -179,6 +220,8 @@ export function subscribeProductAvailability(onChange: () => void) {
         // ignore
       }
       globalAvailabilityChannel = null;
+      isAvailabilityChannelSubscribed = false;
+      pendingAvailabilityBroadcast = false;
     }
   };
 }

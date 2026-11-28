@@ -42,12 +42,40 @@ function escapeHtml(value: string) {
     .replace(/'/g, "&#039;");
 }
 
+export function extractOrderMapsUrl(order: {
+  location_url?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  notes?: string | null;
+}): string {
+  if (order.location_url && order.location_url.trim()) {
+    return order.location_url.trim();
+  }
+  if (
+    order.latitude != null &&
+    order.longitude != null &&
+    !isNaN(Number(order.latitude)) &&
+    !isNaN(Number(order.longitude))
+  ) {
+    return `https://www.google.com/maps?q=${order.latitude},${order.longitude}`;
+  }
+  if (order.notes) {
+    const match = order.notes.match(
+      /https:\/\/(?:www\.)?(?:google\.com\/maps|maps\.google\.com)[^\s|)]+/i
+    );
+    if (match) {
+      return match[0].replace(/[.,;]+$/, "");
+    }
+  }
+  return "";
+}
+
 export async function generateQrCodeDataUrl(text: string): Promise<string> {
   if (!text || !text.trim()) return "";
   try {
     return await QRCode.toDataURL(text.trim(), {
-      width: 150,
-      margin: 1,
+      width: 180,
+      margin: 2,
       color: {
         dark: "#000000",
         light: "#ffffff",
@@ -339,16 +367,7 @@ export async function printUsbText(text: string) {
 }
 
 export async function printOrderReceipt(order: ReceiptOrderData) {
-  // Determine Google Maps URL
-  let mapsUrl = order.location_url || "";
-  if (!mapsUrl && order.latitude && order.longitude) {
-    mapsUrl = `https://www.google.com/maps?q=${order.latitude},${order.longitude}`;
-  } else if (!mapsUrl && order.notes) {
-    const match = order.notes.match(/https:\/\/www\.google\.com\/maps[^\s,|]+/i);
-    if (match) {
-      mapsUrl = match[0];
-    }
-  }
+  const mapsUrl = extractOrderMapsUrl(order);
 
   let qrCodeDataUrl = "";
   if (mapsUrl) {

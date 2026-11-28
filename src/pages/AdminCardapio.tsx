@@ -14,7 +14,7 @@ import {
   type ProductExtra,
 } from "../lib/menuCatalog";
 import { getDefaultExtrasForProduct } from "../data/extras";
-import { setProductAvailability } from "../lib/productAvailability";
+import { setProductAvailability, setProductsAvailabilityBatch } from "../lib/productAvailability";
 import {
   AlertTriangle,
   ArrowDown,
@@ -221,6 +221,10 @@ export default function AdminCardapio() {
 
   // Persistência local e na nuvem
   const persist = async (nextCatalog: MenuCatalog, successNotice?: string) => {
+    if (initialLoading) {
+      showToast("info", "Aguarde o carregamento do cardápio da nuvem...");
+      return;
+    }
     setCatalog(nextCatalog);
     setSyncStatus("saving");
     setSyncMessage("Salvando no servidor...");
@@ -323,6 +327,10 @@ export default function AdminCardapio() {
   };
 
   const toggleCategoryPause = async (categoryId: string) => {
+    if (initialLoading) {
+      showToast("info", "Aguarde o carregamento do cardápio antes de alterar.");
+      return;
+    }
     const cat = catalog.categories.find((c) => c.id === categoryId);
     if (!cat) return;
     const willBePaused = cat.available !== false;
@@ -332,12 +340,14 @@ export default function AdminCardapio() {
       c.id === categoryId ? { ...c, available: nextAvailability } : c
     );
 
-    // Se estiver pausando a categoria, reflete também em product_availability
+    const batchUpdates: Record<number, boolean> = {};
     catalog.products
       .filter((p) => p.categoryId === categoryId)
       .forEach((p) => {
-        setProductAvailability(p.id, nextAvailability ? (p.available !== false) : false).catch(() => {});
+        batchUpdates[p.id] = nextAvailability ? p.available !== false : false;
       });
+
+    await setProductsAvailabilityBatch(batchUpdates);
 
     await persist(
       { ...catalog, categories: nextCategories },
@@ -450,6 +460,10 @@ export default function AdminCardapio() {
   };
 
   const toggleProductPause = async (productId: number) => {
+    if (initialLoading) {
+      showToast("info", "Aguarde o carregamento do cardápio antes de alterar.");
+      return;
+    }
     const prod = catalog.products.find((p) => p.id === productId);
     if (!prod) return;
     const willBePaused = prod.available !== false;
@@ -460,7 +474,7 @@ export default function AdminCardapio() {
     );
 
     // Atualiza também o estoque em product_availability para sincronismo total
-    setProductAvailability(productId, nextAvailability).catch(() => {});
+    await setProductAvailability(productId, nextAvailability);
 
     await persist(
       { ...catalog, products: nextProducts },

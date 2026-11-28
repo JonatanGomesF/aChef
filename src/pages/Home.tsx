@@ -10,8 +10,15 @@ import {
   getProductAvailability,
   PRODUCT_AVAILABILITY_EVENT,
   subscribeProductAvailability,
+  type ProductAvailabilityMap,
 } from "../lib/productAvailability";
-import { fetchMenuCatalog, getMenuCatalog, subscribeMenuCatalog } from "../lib/menuCatalog";
+import {
+  fetchMenuCatalog,
+  getMenuCatalog,
+  hasSavedMenuCatalog,
+  subscribeMenuCatalog,
+  type MenuCatalog,
+} from "../lib/menuCatalog";
 import type { Product } from "../data/products";
 import { Phone, Clock, MapPin, Sparkles, MessageCircle, ChevronUp, ShieldCheck, Heart, Navigation, ExternalLink, PauseCircle } from "lucide-react";
 import { useTheme } from "../context/ThemeContext";
@@ -32,6 +39,7 @@ export default function Home() {
   
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [catalog, setCatalog] = useState(() => getMenuCatalog());
+  const [catalogReady, setCatalogReady] = useState(() => hasSavedMenuCatalog());
   const [availability, setAvailability] = useState(() => getProductAvailability());
   const [modalOpen, setModalOpen] = useState(false);
 
@@ -53,22 +61,45 @@ export default function Home() {
   }, [selectedProduct, availableProducts]);
 
   useEffect(() => {
-    const updateCatalog = () => setCatalog(getMenuCatalog());
-    const updateAvailability = () => setAvailability(getProductAvailability());
-    const unsubscribeAvailability = subscribeProductAvailability(updateAvailability);
+    let active = true;
+
+    const updateCatalog = (e?: Event) => {
+      const detail = (e as CustomEvent<MenuCatalog> | undefined)?.detail;
+      setCatalog(detail && Array.isArray(detail.products) ? detail : getMenuCatalog());
+      setCatalogReady(true);
+    };
+    const updateAvailability = (e?: Event) => {
+      const detail = (e as CustomEvent<ProductAvailabilityMap> | undefined)?.detail;
+      setAvailability(detail && typeof detail === "object" ? detail : getProductAvailability());
+    };
+
+    const unsubscribeAvailability = subscribeProductAvailability(() => {
+      setAvailability(getProductAvailability());
+    });
     const unsubscribeCatalog = subscribeMenuCatalog((latest) => {
+      if (!active) return;
       setCatalog(latest);
+      setCatalogReady(true);
     });
 
     // Busca o cardápio atualizado e estoque do Supabase
-    fetchMenuCatalog().then((latest) => setCatalog(latest));
-    fetchProductAvailability().then(setAvailability);
+    fetchMenuCatalog().then((latest) => {
+      if (!active) return;
+      setCatalog(latest);
+      setCatalogReady(true);
+    });
+    fetchProductAvailability().then((latest) => {
+      if (!active) return;
+      setAvailability(latest);
+    });
 
     // Heartbeat inteligente a cada 3.5 segundos para garantir atualização em tempo real
     // em qualquer dispositivo ou aba, mesmo se houver oscilação de rede
     const heartbeat = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       fetchMenuCatalog().then((latest) => {
+        if (!active) return;
+        setCatalogReady(true);
         setCatalog((prev) => {
           if (JSON.stringify(prev) !== JSON.stringify(latest)) {
             return latest;
@@ -76,13 +107,23 @@ export default function Home() {
           return prev;
         });
       });
-      fetchProductAvailability().then(setAvailability);
+      fetchProductAvailability().then((latest) => {
+        if (!active) return;
+        setAvailability(latest);
+      });
     }, 3500);
 
     const handleFocusSync = () => {
       if (typeof document !== "undefined" && !document.hidden) {
-        fetchMenuCatalog().then((latest) => setCatalog(latest));
-        fetchProductAvailability().then(setAvailability);
+        fetchMenuCatalog().then((latest) => {
+          if (!active) return;
+          setCatalog(latest);
+          setCatalogReady(true);
+        });
+        fetchProductAvailability().then((latest) => {
+          if (!active) return;
+          setAvailability(latest);
+        });
       }
     };
 
@@ -94,6 +135,7 @@ export default function Home() {
     window.addEventListener(PRODUCT_AVAILABILITY_EVENT, updateAvailability);
 
     return () => {
+      active = false;
       clearInterval(heartbeat);
       window.removeEventListener("focus", handleFocusSync);
       document.removeEventListener("visibilitychange", handleFocusSync);
@@ -333,7 +375,22 @@ export default function Home() {
         </div>
 
         <div className="space-y-14">
-          {catalog.categories.map((category) => {
+          {!catalogReady ? (
+            <div className="grid gap-4 grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-3xl border border-gray-100 bg-gray-50 p-4 space-y-3 animate-pulse"
+                >
+                  <div className="aspect-[4/3] rounded-2xl bg-gray-200" />
+                  <div className="h-4 w-3/4 rounded bg-gray-200" />
+                  <div className="h-3 w-full rounded bg-gray-200" />
+                  <div className="h-5 w-1/3 rounded bg-gray-200" />
+                </div>
+              ))}
+            </div>
+          ) : (
+          catalog.categories.map((category) => {
             const categoryProducts = availableProducts.filter((product) => product.categoryId === category.id);
             if (categoryProducts.length === 0) return null;
 
@@ -379,7 +436,8 @@ export default function Home() {
                 </div>
               </div>
             );
-          })}
+          })
+          )}
         </div>
       </section>
 

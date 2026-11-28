@@ -499,22 +499,30 @@ BEGIN
   END IF;
 END $$;
 
--- Permite que garçons autenticados leiam apenas o catálogo de produtos e disponibilidade (somente leitura)
+-- Permite leitura pública do cardápio, disponibilidade e promoções para qualquer sessão (anon e authenticated)
 DO $$
 BEGIN
   IF to_regclass('public.site_theme') IS NOT NULL THEN
     EXECUTE 'DROP POLICY IF EXISTS theme_read_staff ON public.site_theme';
-    EXECUTE 'CREATE POLICY theme_read_staff ON public.site_theme FOR SELECT TO authenticated USING (public.is_staff())';
+    EXECUTE 'DROP POLICY IF EXISTS theme_read_all ON public.site_theme';
+    EXECUTE 'CREATE POLICY theme_read_all ON public.site_theme FOR SELECT TO anon, authenticated USING (true)';
   END IF;
 
   IF to_regclass('public.product_availability') IS NOT NULL THEN
     EXECUTE 'DROP POLICY IF EXISTS product_availability_read_staff ON public.product_availability';
-    EXECUTE 'CREATE POLICY product_availability_read_staff ON public.product_availability FOR SELECT TO authenticated USING (public.is_staff())';
+    EXECUTE 'DROP POLICY IF EXISTS product_availability_read_all ON public.product_availability';
+    EXECUTE 'CREATE POLICY product_availability_read_all ON public.product_availability FOR SELECT TO anon, authenticated USING (true)';
+  END IF;
+
+  IF to_regclass('public.promotions') IS NOT NULL THEN
+    EXECUTE 'DROP POLICY IF EXISTS promotions_read_all ON public.promotions';
+    EXECUTE 'CREATE POLICY promotions_read_all ON public.promotions FOR SELECT TO anon, authenticated USING (true)';
   END IF;
 
   IF to_regclass('public.menu_catalog') IS NOT NULL THEN
     EXECUTE 'DROP POLICY IF EXISTS menu_catalog_read_staff ON public.menu_catalog';
-    EXECUTE 'CREATE POLICY menu_catalog_read_staff ON public.menu_catalog FOR SELECT TO authenticated USING (public.is_staff())';
+    EXECUTE 'DROP POLICY IF EXISTS menu_catalog_read_all ON public.menu_catalog';
+    EXECUTE 'CREATE POLICY menu_catalog_read_all ON public.menu_catalog FOR SELECT TO anon, authenticated USING (true)';
   END IF;
 END $$;
 

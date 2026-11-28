@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from "react";
 import { supabase } from "../services/supabase";
-import { printOrderReceipt, generateQrCodeDataUrl } from "../services/usbPrinter";
+import { printOrderReceipt, generateQrCodeDataUrl, extractOrderMapsUrl } from "../services/usbPrinter";
 import AdminLayout from "../components/AdminLayout";
 import {
   RefreshCw,
@@ -151,9 +151,7 @@ export function formatOrderReceipt(order: Order) {
   if (order.district) lines.push(`Bairro: ${order.district}`);
   if (order.cep) lines.push(`CEP: ${order.cep}`);
 
-  const mapsUrl =
-    order.location_url ||
-    (order.latitude && order.longitude ? `https://www.google.com/maps?q=${order.latitude},${order.longitude}` : "");
+  const mapsUrl = extractOrderMapsUrl(order);
   if (mapsUrl) {
     lines.push(`Localizacao GPS: ${mapsUrl}`);
   }
@@ -200,11 +198,7 @@ export default function AdminPedidos() {
       setSelectedQrDataUrl("");
       return;
     }
-    const mapsUrl =
-      selected.location_url ||
-      (selected.latitude && selected.longitude
-        ? `https://www.google.com/maps?q=${selected.latitude},${selected.longitude}`
-        : selected.notes?.match(/https:\/\/www\.google\.com\/maps[^\s,|]+/i)?.[0] ?? "");
+    const mapsUrl = extractOrderMapsUrl(selected);
 
     if (mapsUrl) {
       generateQrCodeDataUrl(mapsUrl).then((url) => setSelectedQrDataUrl(url));
@@ -720,11 +714,7 @@ export default function AdminPedidos() {
 
             {/* Localização GPS & QR Code */}
             {(() => {
-              const mapsUrl =
-                selected.location_url ||
-                (selected.latitude && selected.longitude
-                  ? `https://www.google.com/maps?q=${selected.latitude},${selected.longitude}`
-                  : selected.notes?.match(/https:\/\/www\.google\.com\/maps[^\s,|]+/i)?.[0] ?? "");
+              const mapsUrl = extractOrderMapsUrl(selected);
 
               if (!mapsUrl) return null;
 

@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase } from "../services/supabase";
 import AdminLayout from "../components/AdminLayout";
 import RevenueGraph from "../components/RevenueGraph";
-import { printOrderReceipt, generateQrCodeDataUrl } from "../services/usbPrinter";
+import { printOrderReceipt, generateQrCodeDataUrl, extractOrderMapsUrl } from "../services/usbPrinter";
 import BalcaoModal from "../components/BalcaoModal";
 import CadastrarProdutoBalcaoModal from "../components/CadastrarProdutoBalcaoModal";
 import {
@@ -209,11 +209,7 @@ export default function AdminDashboard() {
       setViewingQrDataUrl("");
       return;
     }
-    const mapsUrl =
-      viewingItemsOrder.location_url ||
-      (viewingItemsOrder.latitude && viewingItemsOrder.longitude
-        ? `https://www.google.com/maps?q=${viewingItemsOrder.latitude},${viewingItemsOrder.longitude}`
-        : viewingItemsOrder.notes?.match(/https:\/\/www\.google\.com\/maps[^\s,|]+/i)?.[0] ?? "");
+    const mapsUrl = extractOrderMapsUrl(viewingItemsOrder);
 
     if (mapsUrl) {
       generateQrCodeDataUrl(mapsUrl).then((url) => setViewingQrDataUrl(url));
@@ -1720,11 +1716,7 @@ export default function AdminDashboard() {
 
             {/* Localização GPS & QR Code */}
             {(() => {
-              const mapsUrl =
-                viewingItemsOrder.location_url ||
-                (viewingItemsOrder.latitude && viewingItemsOrder.longitude
-                  ? `https://www.google.com/maps?q=${viewingItemsOrder.latitude},${viewingItemsOrder.longitude}`
-                  : viewingItemsOrder.notes?.match(/https:\/\/www\.google\.com\/maps[^\s,|]+/i)?.[0] ?? "");
+              const mapsUrl = extractOrderMapsUrl(viewingItemsOrder);
 
               if (!mapsUrl) return null;
 
