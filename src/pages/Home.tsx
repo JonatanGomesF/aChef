@@ -6,14 +6,18 @@ import ProductModal from "../components/ProductModal";
 import { useCart } from "../context/CartContext";
 import { usePromotions } from "../hooks/usePromotions";
 import {
-  fetchProductAvailability,
+  fetchAvailabilitySnapshot,
+  getCategoryAvailability,
   getProductAvailability,
   PRODUCT_AVAILABILITY_EVENT,
   subscribeProductAvailability,
+  type AvailabilitySnapshot,
+  type CategoryAvailabilityMap,
   type ProductAvailabilityMap,
 } from "../lib/productAvailability";
 import {
   fetchMenuCatalog,
+  fetchMenuCatalogIfChanged,
   getMenuCatalog,
   hasSavedMenuCatalog,
   subscribeMenuCatalog,
@@ -40,20 +44,29 @@ export default function Home() {
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [catalog, setCatalog] = useState(() => getMenuCatalog());
   const [catalogReady, setCatalogReady] = useState(() => hasSavedMenuCatalog());
-  const [availability, setAvailability] = useState(() => getProductAvailability());
+  const [availability, setAvailability] = useState<ProductAvailabilityMap>(() => getProductAvailability());
+  const [categoryAvailability, setCategoryAvailability] = useState<CategoryAvailabilityMap>(() =>
+    getCategoryAvailability()
+  );
   const [modalOpen, setModalOpen] = useState(false);
 
   const availableProducts = useMemo(() => {
     return catalog.products.map((product) => {
       const category = catalog.categories.find((c) => c.id === product.categoryId);
-      const categoryAvailable = category?.available !== false;
-      const productAvailable = product.available !== false && availability[product.id] !== false;
+      const categoryAvailable =
+        categoryAvailability[product.categoryId] !== undefined
+          ? categoryAvailability[product.categoryId] !== false
+          : category?.available !== false;
+      const productAvailable =
+        availability[product.id] !== undefined
+          ? availability[product.id] !== false
+          : product.available !== false;
       return {
         ...product,
         available: categoryAvailable && productAvailable,
       };
     });
-  }, [catalog.products, catalog.categories, availability]);
+  }, [catalog.products, catalog.categories, availability, categoryAvailability]);
 
   const liveSelectedProduct = useMemo(() => {
     if (!selectedProduct) return null;
@@ -69,12 +82,20 @@ export default function Home() {
       setCatalogReady(true);
     };
     const updateAvailability = (e?: Event) => {
-      const detail = (e as CustomEvent<ProductAvailabilityMap> | undefined)?.detail;
-      setAvailability(detail && typeof detail === "object" ? detail : getProductAvailability());
+      const detail = (e as CustomEvent<AvailabilitySnapshot | ProductAvailabilityMap> | undefined)?.detail;
+      if (detail && typeof detail === "object" && "products" in detail && "categories" in detail) {
+        const snap = detail as AvailabilitySnapshot;
+        setAvailability(snap.products);
+        setCategoryAvailability(snap.categories);
+      } else {
+        setAvailability(getProductAvailability());
+        setCategoryAvailability(getCategoryAvailability());
+      }
     };
 
     const unsubscribeAvailability = subscribeProductAvailability(() => {
       setAvailability(getProductAvailability());
+      setCategoryAvailability(getCategoryAvailability());
     });
     const unsubscribeCatalog = subscribeMenuCatalog((latest) => {
       if (!active) return;
@@ -82,47 +103,44 @@ export default function Home() {
       setCatalogReady(true);
     });
 
-    // Busca o cardápio atualizado e estoque do Supabase
+    // Busca o cardápio atualizado e disponibilidade leve do Supabase
     fetchMenuCatalog().then((latest) => {
       if (!active) return;
       setCatalog(latest);
       setCatalogReady(true);
     });
-    fetchProductAvailability().then((latest) => {
+    fetchAvailabilitySnapshot().then((snap) => {
       if (!active) return;
-      setAvailability(latest);
+      setAvailability(snap.products);
+      setCategoryAvailability(snap.categories);
     });
 
-    // Heartbeat inteligente a cada 3.5 segundos para garantir atualização em tempo real
-    // em qualquer dispositivo ou aba, mesmo se houver oscilação de rede
+    // Heartbeat leve a cada 3.5 segundos: verifica só o updated_at do catálogo (~120 bytes) + disponibilidade (< 1KB)
     const heartbeat = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      fetchMenuCatalog().then((latest) => {
-        if (!active) return;
+      fetchMenuCatalogIfChanged().then((latest) => {
+        if (!active || !latest) return;
         setCatalogReady(true);
-        setCatalog((prev) => {
-          if (JSON.stringify(prev) !== JSON.stringify(latest)) {
-            return latest;
-          }
-          return prev;
-        });
+        setCatalog(latest);
       });
-      fetchProductAvailability().then((latest) => {
+      fetchAvailabilitySnapshot().then((snap) => {
         if (!active) return;
-        setAvailability(latest);
+        setAvailability(snap.products);
+        setCategoryAvailability(snap.categories);
       });
     }, 3500);
 
     const handleFocusSync = () => {
       if (typeof document !== "undefined" && !document.hidden) {
-        fetchMenuCatalog().then((latest) => {
-          if (!active) return;
+        fetchMenuCatalogIfChanged().then((latest) => {
+          if (!active || !latest) return;
           setCatalog(latest);
           setCatalogReady(true);
         });
-        fetchProductAvailability().then((latest) => {
+        fetchAvailabilitySnapshot().then((snap) => {
           if (!active) return;
-          setAvailability(latest);
+          setAvailability(snap.products);
+          setCategoryAvailability(snap.categories);
         });
       }
     };
@@ -394,7 +412,10 @@ export default function Home() {
             const categoryProducts = availableProducts.filter((product) => product.categoryId === category.id);
             if (categoryProducts.length === 0) return null;
 
-            const isCategoryPaused = category.available === false;
+            const isCategoryPaused =
+              categoryAvailability[category.id] !== undefined
+                ? categoryAvailability[category.id] === false
+                : category.available === false;
             return (
               <div key={category.id} className="space-y-6">
                 <div className="flex flex-wrap items-center gap-3">

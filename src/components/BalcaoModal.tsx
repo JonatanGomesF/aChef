@@ -12,9 +12,11 @@ import {
   type BalcaoProduct,
 } from "../lib/balcaoProducts";
 import {
-  fetchProductAvailability,
+  fetchAvailabilitySnapshot,
+  getCategoryAvailability,
   getProductAvailability,
   subscribeProductAvailability,
+  type CategoryAvailabilityMap,
   type ProductAvailabilityMap,
 } from "../lib/productAvailability";
 import {
@@ -111,6 +113,9 @@ export default function BalcaoModal({
   const [menuCatalog, setMenuCatalog] = useState<MenuCatalog>(getMenuCatalog);
   const [balcaoProducts, setBalcaoProducts] = useState<BalcaoProduct[]>(getBalcaoProducts);
   const [availability, setAvailability] = useState<ProductAvailabilityMap>(getProductAvailability);
+  const [categoryAvailability, setCategoryAvailability] = useState<CategoryAvailabilityMap>(
+    getCategoryAvailability
+  );
 
   // ── Comandas State ──
   const [comandas, setComandas] = useState<Comanda[]>([]);
@@ -180,12 +185,16 @@ export default function BalcaoModal({
 
     fetchMenuCatalog().then(setMenuCatalog);
     fetchBalcaoProducts().then(setBalcaoProducts);
-    fetchProductAvailability().then(setAvailability);
+    fetchAvailabilitySnapshot().then((snap) => {
+      setAvailability(snap.products);
+      setCategoryAvailability(snap.categories);
+    });
 
     const unsubMenu = subscribeMenuCatalog(setMenuCatalog);
     const unsubBalcao = subscribeBalcaoProducts(setBalcaoProducts);
     const unsubAvail = subscribeProductAvailability(() => {
       setAvailability(getProductAvailability());
+      setCategoryAvailability(getCategoryAvailability());
     });
 
     return () => {
@@ -201,7 +210,13 @@ export default function BalcaoModal({
 
     (menuCatalog.products || []).forEach((p) => {
       const cat = (menuCatalog.categories || []).find((c) => c.id === p.categoryId);
-      const isAvail = availability[p.id] !== false && p.available !== false;
+      const catAvail =
+        categoryAvailability[p.categoryId] !== undefined
+          ? categoryAvailability[p.categoryId] !== false
+          : cat?.available !== false;
+      const prodAvail =
+        availability[p.id] !== undefined ? availability[p.id] !== false : p.available !== false;
+      const isAvail = catAvail && prodAvail;
       list.push({
         id: `cardapio-${p.id}`,
         numericId: p.id,
@@ -229,7 +244,7 @@ export default function BalcaoModal({
     });
 
     return list;
-  }, [menuCatalog, balcaoProducts, availability]);
+  }, [menuCatalog, balcaoProducts, availability, categoryAvailability]);
 
   const selectedProduct = useMemo(
     () => allProducts.find((p) => p.id === selectedProductId) || null,

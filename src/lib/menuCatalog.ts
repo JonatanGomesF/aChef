@@ -27,8 +27,9 @@ export const MENU_CATALOG_STORAGE_KEY = "yakinhome_menu_catalog";
 export const MENU_CATALOG_EVENT = "yakinhome-menu-catalog-updated";
 const DEFAULT_CATEGORY_ID = "yakissobas";
 
-// Cache em memória impede perda do cardápio quando o localStorage excede a cota (ex.: fotos base64)
+// Cache em memória impede perda do cardápio quando o localStorage excede a cota (~5MB com fotos base64)
 let inMemoryCatalog: MenuCatalog | null = null;
+let lastKnownRemoteUpdatedAt: string | null = null;
 let isRealtimeSubscribed = false;
 let pendingBroadcast = false;
 
@@ -181,8 +182,8 @@ export function saveLocalMenuCatalog(catalog: MenuCatalog, broadcastAcrossTabs =
   if (typeof localStorage !== "undefined") {
     try {
       localStorage.setItem(MENU_CATALOG_STORAGE_KEY, JSON.stringify(normalized));
-    } catch (err) {
-      console.warn("Aviso ao salvar cardápio no localStorage (mantido em memória):", err);
+    } catch {
+      // Catálogo com muitas fotos base64 pode ultrapassar ~5MB do localStorage; mantém em memória sem falhar
     }
   }
 
@@ -209,11 +210,14 @@ export async function fetchMenuCatalog(): Promise<MenuCatalog> {
   try {
     const { data, error } = await supabase
       .from("site_theme")
-      .select("theme_data")
+      .select("theme_data, updated_at")
       .eq("id", 2)
       .maybeSingle();
 
     if (!error && data?.theme_data) {
+      if (data.updated_at) {
+        lastKnownRemoteUpdatedAt = String(data.updated_at);
+      }
       const parsed = (data.theme_data.catalog || data.theme_data) as MenuCatalog;
       if (Array.isArray(parsed?.categories) && Array.isArray(parsed?.products)) {
         return saveLocalMenuCatalog(parsed, false);
@@ -224,6 +228,31 @@ export async function fetchMenuCatalog(): Promise<MenuCatalog> {
   } catch (error) {
     console.warn("Não foi possível carregar cardápio do Supabase:", error);
     return inMemoryCatalog ?? getMenuCatalog();
+  }
+}
+
+/**
+ * Verifica apenas o timestamp updated_at (~120 bytes) antes de baixar os MBs de fotos do catálogo.
+ */
+export async function fetchMenuCatalogIfChanged(): Promise<MenuCatalog | null> {
+  if (!inMemoryCatalog) {
+    return fetchMenuCatalog();
+  }
+  try {
+    const { data, error } = await supabase
+      .from("site_theme")
+      .select("updated_at")
+      .eq("id", 2)
+      .maybeSingle();
+
+    if (error || !data?.updated_at) return null;
+    const remoteTs = String(data.updated_at);
+    if (lastKnownRemoteUpdatedAt && remoteTs === lastKnownRemoteUpdatedAt) {
+      return null;
+    }
+    return fetchMenuCatalog();
+  } catch {
+    return null;
   }
 }
 
@@ -251,6 +280,7 @@ export async function saveMenuCatalog(
   const normalized = saveLocalMenuCatalog(catalog);
   let savedToRemote = false;
   let remoteError: string | undefined;
+  const nowIso = new Date().toISOString();
 
   try {
     const { error: themeError } = await supabase.from("site_theme").upsert({
@@ -258,7 +288,7 @@ export async function saveMenuCatalog(
       theme_data: {
         catalog: normalized,
       },
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     });
 
     if (themeError) {
@@ -266,6 +296,7 @@ export async function saveMenuCatalog(
       remoteError = themeError.message;
     } else {
       savedToRemote = true;
+      lastKnownRemoteUpdatedAt = nowIso;
     }
   } catch (err: unknown) {
     console.warn("Erro ao salvar cardápio no Supabase:", err);
@@ -317,25 +348,17 @@ function ensureRealtimeSubscription() {
         },
       })
       // 1. Escuta sinal leve via Broadcast WebSocket e busca estado oficial do Supabase
-      .on("broadcast", { event: "menu-catalog-updated" }, async (payload: { payload?: { catalog?: MenuCatalog } }) => {
-        const remoteCatalog = payload?.payload?.catalog;
-        if (remoteCatalog && Array.isArray(remoteCatalog.categories) && Array.isArray(remoteCatalog.products)) {
-          const saved = saveLocalMenuCatalog(remoteCatalog, false);
-          notifySubscribers(saved);
-        } else {
-          const latest = await fetchMenuCatalog();
-          notifySubscribers(latest);
-        }
+      .on("broadcast", { event: "menu-catalog-updated" }, async () => {
+        const latest = await fetchMenuCatalog();
+        notifySubscribers(latest);
       })
-      // 2. Escuta alterações diretas no banco Postgres (site_theme id=2)
+      // 2. Escuta alterações diretas no banco Postgres apenas na linha id=2
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "site_theme" },
-        async (payload: { new?: { id?: number } }) => {
-          if (!payload?.new || payload.new.id === 2) {
-            const latest = await fetchMenuCatalog();
-            notifySubscribers(latest);
-          }
+        { event: "*", schema: "public", table: "site_theme", filter: "id=eq.2" },
+        async () => {
+          const latest = await fetchMenuCatalog();
+          notifySubscribers(latest);
         }
       )
       .subscribe((status) => {

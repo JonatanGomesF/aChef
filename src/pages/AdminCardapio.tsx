@@ -6,6 +6,7 @@ import {
   createProductId,
   fetchMenuCatalog,
   getMenuCatalog,
+  saveLocalMenuCatalog,
   saveMenuCatalog,
   subscribeMenuCatalog,
   type MenuCatalog,
@@ -14,7 +15,16 @@ import {
   type ProductExtra,
 } from "../lib/menuCatalog";
 import { getDefaultExtrasForProduct } from "../data/extras";
-import { setProductAvailability, setProductsAvailabilityBatch } from "../lib/productAvailability";
+import {
+  fetchAvailabilitySnapshot,
+  getCategoryAvailability,
+  getProductAvailability,
+  setCategoryAvailability,
+  setProductsAvailabilityBatch,
+  subscribeProductAvailability,
+  type CategoryAvailabilityMap,
+  type ProductAvailabilityMap,
+} from "../lib/productAvailability";
 import {
   AlertTriangle,
   ArrowDown,
@@ -93,7 +103,7 @@ function moveItem<T>(items: T[], fromIndex: number, toIndex: number): T[] {
 /**
  * Redimensiona e comprime imagem no cliente para evitar payload gigante em localStorage/Supabase
  */
-async function compressImage(file: File, maxWidth = 800, quality = 0.82): Promise<string> {
+async function compressImage(file: File, maxWidth = 480, quality = 0.72): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = reject;
@@ -132,6 +142,12 @@ async function compressImage(file: File, maxWidth = 800, quality = 0.82): Promis
 
 export default function AdminCardapio() {
   const [catalog, setCatalog] = useState<MenuCatalog>(() => getMenuCatalog());
+  const [prodAvailability, setProdAvailability] = useState<ProductAvailabilityMap>(() =>
+    getProductAvailability()
+  );
+  const [catAvailability, setCatAvailability] = useState<CategoryAvailabilityMap>(() =>
+    getCategoryAvailability()
+  );
   const [form, setForm] = useState<ProductForm>(emptyForm);
   const [categoryName, setCategoryName] = useState("");
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
@@ -173,24 +189,18 @@ export default function AdminCardapio() {
     async function initCatalog() {
       setInitialLoading(true);
       try {
-        const remote = await fetchMenuCatalog();
+        const [remote, snap] = await Promise.all([
+          fetchMenuCatalog(),
+          fetchAvailabilitySnapshot(),
+        ]);
+        if (isMounted) {
+          setProdAvailability(snap.products);
+          setCatAvailability(snap.categories);
+        }
         if (isMounted && remote) {
           setCatalog(remote);
           setSyncStatus("saved");
           setSyncMessage("Sincronizado com a nuvem");
-
-          // Garante persistência na nuvem caso Marmitas Grandes tenha sido populada
-          const marmitasGrandes = remote.categories.find(
-            (c) =>
-              c.name.toLowerCase().includes("marmitas grandes") ||
-              c.id.toLowerCase().includes("marmitas-grandes")
-          );
-          if (marmitasGrandes) {
-            const count = remote.products.filter((p) => p.categoryId === marmitasGrandes.id).length;
-            if (count > 0) {
-              saveMenuCatalog(remote).catch(() => {});
-            }
-          }
         }
       } catch (err) {
         console.warn("Erro ao buscar cardápio da nuvem:", err);
@@ -207,10 +217,17 @@ export default function AdminCardapio() {
         setCatalog(updatedCatalog);
       }
     });
+    const unsubscribeAvailability = subscribeProductAvailability(() => {
+      if (isMounted) {
+        setProdAvailability(getProductAvailability());
+        setCatAvailability(getCategoryAvailability());
+      }
+    });
 
     return () => {
       isMounted = false;
       unsubscribe();
+      unsubscribeAvailability();
     };
   }, []);
 
@@ -240,7 +257,12 @@ export default function AdminCardapio() {
     } else {
       setSyncStatus("error");
       setSyncMessage(result.error ? `Erro ao salvar: ${result.error}` : "Salvo apenas localmente");
-      showToast("error", "Salvo localmente, mas houve erro ao sincronizar na nuvem. Verifique sua conexão.");
+      showToast(
+        "error",
+        result.error
+          ? `Erro ao sincronizar na nuvem: ${result.error}`
+          : "Salvo localmente, mas houve erro ao sincronizar na nuvem. Verifique sua conexão."
+      );
     }
   };
 
@@ -326,6 +348,16 @@ export default function AdminCardapio() {
     await persist({ ...catalog, categories: reordered });
   };
 
+  const isCatPaused = (cat: MenuCategory) =>
+    catAvailability[cat.id] !== undefined
+      ? catAvailability[cat.id] === false
+      : cat.available === false;
+
+  const isProdPaused = (prod: MenuProduct) =>
+    prodAvailability[prod.id] !== undefined
+      ? prodAvailability[prod.id] === false
+      : prod.available === false;
+
   const toggleCategoryPause = async (categoryId: string) => {
     if (initialLoading) {
       showToast("info", "Aguarde o carregamento do cardápio antes de alterar.");
@@ -333,7 +365,7 @@ export default function AdminCardapio() {
     }
     const cat = catalog.categories.find((c) => c.id === categoryId);
     if (!cat) return;
-    const willBePaused = cat.available !== false;
+    const willBePaused = !isCatPaused(cat);
     const nextAvailability = !willBePaused;
 
     const nextCategories = catalog.categories.map((c) =>
@@ -344,17 +376,32 @@ export default function AdminCardapio() {
     catalog.products
       .filter((p) => p.categoryId === categoryId)
       .forEach((p) => {
-        batchUpdates[p.id] = nextAvailability ? p.available !== false : false;
+        batchUpdates[p.id] = nextAvailability ? !isProdPaused(p) : false;
       });
 
-    await setProductsAvailabilityBatch(batchUpdates);
+    const nextCatalog = saveLocalMenuCatalog({ ...catalog, categories: nextCategories });
+    setCatalog(nextCatalog);
+    setSyncStatus("saving");
+    setSyncMessage("Sincronizando...");
 
-    await persist(
-      { ...catalog, categories: nextCategories },
-      willBePaused
-        ? `Categoria "${cat.name}" pausada no cardápio!`
-        : `Categoria "${cat.name}" ativada no cardápio!`
-    );
+    const res = await setCategoryAvailability(categoryId, nextAvailability, batchUpdates);
+    setProdAvailability(res.snapshot.products);
+    setCatAvailability(res.snapshot.categories);
+
+    if (res.success) {
+      setSyncStatus("saved");
+      setSyncMessage("Sincronizado na nuvem (Supabase)");
+      showToast(
+        "success",
+        willBePaused
+          ? `Categoria "${cat.name}" pausada no cardápio!`
+          : `Categoria "${cat.name}" ativada no cardápio!`
+      );
+    } else {
+      setSyncStatus("error");
+      setSyncMessage(res.error ? `Erro: ${res.error}` : "Erro ao sincronizar");
+      showToast("error", `Erro ao sincronizar: ${res.error || "verifique sua conexão."}`);
+    }
   };
 
   // ── PRODUTOS ──
@@ -466,22 +513,35 @@ export default function AdminCardapio() {
     }
     const prod = catalog.products.find((p) => p.id === productId);
     if (!prod) return;
-    const willBePaused = prod.available !== false;
+    const willBePaused = !isProdPaused(prod);
     const nextAvailability = !willBePaused;
 
     const nextProducts = catalog.products.map((p) =>
       p.id === productId ? { ...p, available: nextAvailability } : p
     );
 
-    // Atualiza também o estoque em product_availability para sincronismo total
-    await setProductAvailability(productId, nextAvailability);
+    const nextCatalog = saveLocalMenuCatalog({ ...catalog, products: nextProducts });
+    setCatalog(nextCatalog);
+    setSyncStatus("saving");
+    setSyncMessage("Sincronizando...");
 
-    await persist(
-      { ...catalog, products: nextProducts },
-      willBePaused
-        ? `Item "${prod.name}" pausado no cardápio!`
-        : `Item "${prod.name}" liberado no cardápio!`
-    );
+    const res = await setProductsAvailabilityBatch({ [productId]: nextAvailability });
+    setProdAvailability(res.products);
+
+    if (res.success) {
+      setSyncStatus("saved");
+      setSyncMessage("Sincronizado na nuvem (Supabase)");
+      showToast(
+        "success",
+        willBePaused
+          ? `Item "${prod.name}" pausado no cardápio!`
+          : `Item "${prod.name}" liberado no cardápio!`
+      );
+    } else {
+      setSyncStatus("error");
+      setSyncMessage(res.error ? `Erro: ${res.error}` : "Erro ao sincronizar");
+      showToast("error", `Erro ao sincronizar: ${res.error || "verifique sua conexão."}`);
+    }
   };
 
   // ── GERENCIAMENTO DE ADICIONAIS POR ITEM (CRIAR, DELETAR, ATUALIZAR) ──
@@ -1206,7 +1266,7 @@ export default function AdminCardapio() {
                               <h2 className="text-white font-black text-lg tracking-tight">
                                 {category.name}
                               </h2>
-                              {category.available === false && (
+                              {isCatPaused(category) && (
                                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-black uppercase tracking-wider">
                                   <PauseCircle size={11} />
                                   Pausada
@@ -1265,13 +1325,13 @@ export default function AdminCardapio() {
                           type="button"
                           onClick={() => toggleCategoryPause(category.id)}
                           className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-black transition-all cursor-pointer ${
-                            category.available === false
+                            isCatPaused(category)
                               ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 shadow-sm"
                               : "border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
                           }`}
-                          title={category.available === false ? "Liberar categoria" : "Pausar categoria inteira no cardápio"}
+                          title={isCatPaused(category) ? "Liberar categoria" : "Pausar categoria inteira no cardápio"}
                         >
-                          {category.available === false ? (
+                          {isCatPaused(category) ? (
                             <>
                               <PlayCircle size={14} className="text-emerald-400" />
                               <span>Ativar Categoria</span>
@@ -1377,12 +1437,12 @@ export default function AdminCardapio() {
                                   src={product.image}
                                   alt={product.name}
                                   className={`w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 ${
-                                    product.available === false || category.available === false
+                                    isProdPaused(product) || isCatPaused(category)
                                       ? "grayscale opacity-50"
                                       : ""
                                   }`}
                                 />
-                                {(product.available === false || category.available === false) && (
+                                {(isProdPaused(product) || isCatPaused(category)) && (
                                   <div className="absolute inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center text-amber-400">
                                     <PauseCircle size={22} />
                                   </div>
@@ -1428,10 +1488,10 @@ export default function AdminCardapio() {
                                       Em edição
                                     </span>
                                   )}
-                                  {(product.available === false || category.available === false) && (
+                                  {(isProdPaused(product) || isCatPaused(category)) && (
                                     <span className="inline-flex items-center gap-1 rounded-full bg-red-600/20 border border-red-500/30 text-red-300 px-2.5 py-0.5 text-[10px] font-black uppercase tracking-wider">
                                       <PauseCircle size={11} />
-                                      {category.available === false ? "Pausado (Categoria)" : "Pausado"}
+                                      {isCatPaused(category) ? "Pausado (Categoria)" : "Pausado"}
                                     </span>
                                   )}
                                 </div>
@@ -1444,13 +1504,13 @@ export default function AdminCardapio() {
                                   type="button"
                                   onClick={() => toggleProductPause(product.id)}
                                   className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-black transition-all cursor-pointer ${
-                                    product.available === false
+                                    isProdPaused(product)
                                       ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 shadow-sm"
                                       : "border-amber-500/20 bg-amber-500/10 text-amber-300/80 hover:text-amber-200 hover:bg-amber-500/20"
                                   }`}
-                                  title={product.available === false ? "Liberar item no cardápio" : "Pausar item no cardápio"}
+                                  title={isProdPaused(product) ? "Liberar item no cardápio" : "Pausar item no cardápio"}
                                 >
-                                  {product.available === false ? (
+                                  {isProdPaused(product) ? (
                                     <>
                                       <PlayCircle size={13} className="text-emerald-400" />
                                       <span>Liberar</span>

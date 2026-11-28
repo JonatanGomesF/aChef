@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import AdminLayout from "../components/AdminLayout";
 import type { Product } from "../data/products";
-import { fetchMenuCatalog, getMenuCatalog, saveMenuCatalog, subscribeMenuCatalog } from "../lib/menuCatalog";
+import { fetchMenuCatalog, getMenuCatalog, saveLocalMenuCatalog, subscribeMenuCatalog } from "../lib/menuCatalog";
 import {
   fetchProductAvailability,
   getProductAvailability,
@@ -12,12 +12,11 @@ import {
 import { ToggleLeft, ToggleRight } from "lucide-react";
 
 export default function AdminProdutos() {
-  const [availability, setAvailability] = useState<Record<number, boolean>>({});
+  const [availability, setAvailability] = useState<Record<number, boolean>>(() => getProductAvailability());
   const [products, setProducts] = useState(() => getMenuCatalog().products);
   const [savingProductId, setSavingProductId] = useState<number | null>(null);
 
   useEffect(() => {
-    setAvailability(getProductAvailability());
     fetchProductAvailability().then(setAvailability);
 
     fetchMenuCatalog().then((cat) => setProducts(cat.products));
@@ -43,19 +42,22 @@ export default function AdminProdutos() {
   }, []);
 
   const toggleAvailability = async (product: Product) => {
-    const isCurrentlyAvailable = availability[product.id] !== false && product.available !== false;
+    const isCurrentlyAvailable =
+      availability[product.id] !== undefined
+        ? availability[product.id] !== false
+        : product.available !== false;
     const nextState = !isCurrentlyAvailable;
 
     setSavingProductId(product.id);
     const nextAvailability = await setProductAvailability(product.id, nextState);
     setAvailability(nextAvailability);
 
-    // Também atualiza no menuCatalog para sincronização perfeita em tempo real na nuvem
+    // Atualiza o cache local do catálogo sem reenviar imagens em base64 para o Supabase
     const currentCatalog = getMenuCatalog();
     const updatedProducts = currentCatalog.products.map((p) =>
       p.id === product.id ? { ...p, available: nextState } : p
     );
-    await saveMenuCatalog({ ...currentCatalog, products: updatedProducts });
+    saveLocalMenuCatalog({ ...currentCatalog, products: updatedProducts });
     setSavingProductId(null);
   };
 
